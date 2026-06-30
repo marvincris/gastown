@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,8 +41,9 @@ Role shortcuts: "mayor" in mail/nudge addresses resolves to this agent.`,
 }
 
 var (
-	mayorAgentOverride string
-	mayorStatusRunning bool
+	mayorAgentOverride  string
+	mayorStatusRunning  bool
+	mayorAttachRetried  bool
 )
 
 var mayorStartCmd = &cobra.Command{
@@ -281,6 +283,20 @@ func runMayorAttach(cmd *cobra.Command, args []string) error {
 
 			// Note: respawn-pane automatically resets remain-on-exit to off
 			if err := t.RespawnPane(paneID, startupCmd); err != nil {
+				// If the pane is stale (session exists but pane is gone), recreate
+				// the session and retry — mirrors the crew_at stale-session recovery.
+				if strings.Contains(err.Error(), "can't find pane") {
+					if mayorAttachRetried {
+						return fmt.Errorf("stale session persists after cleanup: %w", err)
+					}
+					fmt.Println("Stale session detected, recreating...")
+					if killErr := t.KillSession(sessionID); killErr != nil && killErr != tmux.ErrSessionNotFound {
+						return fmt.Errorf("failed to kill stale session: %w", killErr)
+					}
+					mayorAttachRetried = true
+					defer func() { mayorAttachRetried = false }()
+					return runMayorAttach(cmd, args)
+				}
 				return fmt.Errorf("restarting runtime: %w", err)
 			}
 
