@@ -573,13 +573,22 @@ func (m *SessionManager) Start(polecat string, opts SessionStartOptions) error {
 
 	// Verify beacon delivery for hook+prompt agents (Mode A, hi-y44).
 	// Fresh spawns may show the Claude Code splash screen with the CLI beacon
-	// pre-filled but not auto-submitted. If the agent is still idle after startup,
+	// pre-filled but not auto-submitted — or, in the worst case, the beacon
+	// never lands in the composer at all (hq-1acje: "kickoff never delivered,
+	// nothing in composer"). If the agent is still idle after startup,
 	// re-deliver the work instructions via nudge to kick it into action.
-	// Runs asynchronously: verifyStartupNudgeDelivery sleeps before checking, so a
-	// synchronous call would add ~25s to every successful polecat startup on the
-	// common gt sling path. Non-fatal: the witness zombie patrol handles unrecovered stalls.
+	//
+	// Runs synchronously with short polling (not the ~25s
+	// verifyStartupNudgeDelivery used elsewhere): this path's caller is the
+	// short-lived `gt sling` CLI process, which exits right after Start()
+	// returns. A fire-and-forget goroutine here is killed by process exit
+	// before it ever gets to check anything — that silent gap is exactly how
+	// the empty-composer variant escaped detection. verifyKickoffDelivered
+	// polls in short intervals and returns as soon as the agent is confirmed
+	// busy, so the added latency on the common successful-spawn path is
+	// small (typically under a second), not the full poll window.
 	if !fallbackInfo.SendBeaconNudge && !fallbackInfo.SendStartupNudge {
-		go m.verifyStartupNudgeDelivery(sessionID, runtimeConfig, startupNudgeContent)
+		m.verifyKickoffDelivered(sessionID, runtimeConfig, startupNudgeContent)
 	}
 
 	// Legacy fallback for other startup paths (non-fatal)
@@ -960,6 +969,67 @@ func (m *SessionManager) verifyStartupNudgeDelivery(sessionID string, rc *config
 	// The witness zombie patrol will handle this case.
 	if m.tmux.IsIdle(sessionID) {
 		fmt.Fprintf(os.Stderr, "[startup-nudge] WARNING: agent %s still idle after %d nudge retries\n",
+			sessionID, maxRetries)
+	}
+}
+
+// verifyKickoffDelivered performs a fast, bounded check that the initial
+// CLI beacon prompt landed and is being processed, retrying via NudgeSession
+// if not (hq-1acje empty-composer variant). Unlike verifyStartupNudgeDelivery
+// (tuned with a ~25s pre-check delay for a different race), this uses short
+// polling with early exit so it's safe to call synchronously without adding
+// meaningful latency to the common successful-spawn path — see the call site
+// comment in Start() for why synchronous is required here.
+func (m *SessionManager) verifyKickoffDelivered(sessionID string, rc *config.RuntimeConfig, retryContent string) {
+	// Only verify for agents with prompt detection. Without ReadyPromptPrefix,
+	// we can't distinguish "idle at prompt" from "busy processing".
+	if rc == nil || rc.Tmux == nil || rc.Tmux.ReadyPromptPrefix == "" {
+		return
+	}
+
+	const (
+		pollInterval = 500 * time.Millisecond
+		pollWindow   = 4 * time.Second
+		maxRetries   = 2
+	)
+
+	if strings.TrimSpace(retryContent) == "" {
+		retryContent = runtime.StartupNudgeContent()
+	}
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		delivered := false
+		deadline := time.Now().Add(pollWindow)
+		for time.Now().Before(deadline) {
+			running, err := m.tmux.HasSession(sessionID)
+			if err != nil || !running {
+				return // Session died, nothing to verify.
+			}
+			if !m.tmux.IsIdle(sessionID) {
+				delivered = true // Agent is busy — kickoff landed and is processing.
+				break
+			}
+			time.Sleep(pollInterval)
+		}
+
+		if delivered {
+			return
+		}
+
+		// Still idle after the full poll window — the kickoff was lost
+		// (never typed, or typed but never submitted). Retry.
+		fmt.Fprintf(os.Stderr, "[kickoff-verify] attempt %d/%d: agent %s idle at prompt, retrying kickoff\n",
+			attempt, maxRetries, sessionID)
+		if err := m.tmux.NudgeSession(sessionID, retryContent); err != nil {
+			fmt.Fprintf(os.Stderr, "[kickoff-verify] retry nudge failed for %s: %v\n", sessionID, err)
+			return
+		}
+	}
+
+	// Exhausted retries and still idle — log a warning. The witness zombie
+	// patrol / check-recovery handles unrecovered stalls from here.
+	if m.tmux.IsIdle(sessionID) {
+		fmt.Fprintf(os.Stderr, "[kickoff-verify] WARNING: agent %s still idle after %d kickoff retries\n",
 			sessionID, maxRetries)
 	}
 }

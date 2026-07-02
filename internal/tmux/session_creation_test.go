@@ -220,6 +220,36 @@ func TestContainsRewindIndicators(t *testing.T) {
 	}
 }
 
+// TestContainsSurveyDialogIndicators verifies detection of Claude Code's
+// post-session feedback survey (hq-1acje).
+func TestContainsSurveyDialogIndicators(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"empty", "", false},
+		{"normal prompt", "❯ hello world", false},
+		{"busy indicator", "⏵⏵ Running tool... esc to interrupt", false},
+		{"survey question alone", "How is Claude doing this session?", true},
+		{"survey case insensitive", "HOW IS CLAUDE DOING this session?\n1 2 3 4 5", true},
+		{"rate this session + enter to select", "Rate this session\nEnter to select", true},
+		{"rate this session + esc to skip", "Rate this session (1-5)\nEsc to skip", true},
+		{"conversation mentioning rating", "User said: how is claude doing lately\n❯ ", false},
+		{"only rate this session no action", "Rate this session sometime", false},
+		{"only enter to select no rating", "Choose an option\nEnter to select", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := containsSurveyDialogIndicators(tt.content)
+			if got != tt.want {
+				t.Errorf("containsSurveyDialogIndicators(%q) = %v, want %v", tt.content, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestSendMessageToTarget_Chunking verifies that long messages are chunked.
 func TestSendMessageToTarget_Chunking(t *testing.T) {
 	tm := newTestTmux(t)

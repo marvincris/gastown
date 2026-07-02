@@ -1456,6 +1456,52 @@ func (t *Tmux) dismissRewindMode(target string) {
 	time.Sleep(300 * time.Millisecond)
 }
 
+// isInSurveyDialog checks if a tmux target is displaying Claude Code's
+// post-session feedback survey ("How is Claude doing this session?").
+// Like Rewind, this dialog steals input focus: a nudge arriving while it's
+// open is captured as a survey response rather than delivered to the agent,
+// and text must never be typed into it (hq-1acje).
+func (t *Tmux) isInSurveyDialog(target string) bool {
+	content, err := t.CapturePane(target, 15)
+	if err != nil {
+		return false
+	}
+	return containsSurveyDialogIndicators(content)
+}
+
+// containsSurveyDialogIndicators checks pane content for Claude Code's
+// feedback survey menu patterns. Requires the survey question alongside a
+// selection prompt to avoid false positives from ordinary conversation text.
+func containsSurveyDialogIndicators(content string) bool {
+	lower := strings.ToLower(content)
+
+	// Exact dialog phrasing — specific enough that it won't appear in
+	// ordinary conversation about Claude's performance.
+	if strings.Contains(lower, "how is claude doing this session") {
+		return true
+	}
+
+	surveyActionPairs := [][2]string{
+		{"rate this session", "enter to select"},
+		{"rate this session", "esc to skip"},
+	}
+	for _, pair := range surveyActionPairs {
+		if strings.Contains(lower, pair[0]) && strings.Contains(lower, pair[1]) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// dismissSurveyDialog cancels Claude Code's feedback survey without
+// submitting a response. Sends Escape (skip) rather than a numeric rating —
+// nudge/kickoff content must never be typed into a survey option dialog.
+func (t *Tmux) dismissSurveyDialog(target string) {
+	_, _ = t.run("send-keys", "-t", target, "Escape")
+	time.Sleep(300 * time.Millisecond)
+}
+
 // sendEnterVerified sends Enter to a tmux target and verifies it was processed
 // by checking that the pane content changes. Under load, tmux may buffer
 // keystrokes, causing Enter to race with text delivery — Enter arrives while
@@ -1463,11 +1509,19 @@ func (t *Tmux) dismissRewindMode(target string) {
 // stream rather than a separate submit action.
 //
 // After sending Enter, polls the pane content with exponential backoff. If the
-// content hasn't changed (Enter wasn't processed), retries the Enter keystroke.
-// Max 3 retries before returning an error.
+// content hasn't changed, a plain Enter retry is tried first (cheap, handles
+// simple races). If that still doesn't register, the composer is reset with
+// C-u and the original text is retyped before Enter is retried — this is the
+// only sequence that reliably recovers a stuck composer in practice (hq-1acje:
+// "even manual tmux send-keys Enter was swallowed until input state reset
+// with C-u + retype"). If a survey dialog appears mid-retry, it's dismissed
+// with Escape (never typed into) before continuing. Max 3 retries before
+// returning an error.
 //
-// Falls back to best-effort (no verification) if pane capture fails.
-func (t *Tmux) sendEnterVerified(target string) error {
+// text is the original message that was sent before Enter — needed to
+// retype the composer if it must be reset. Falls back to best-effort (no
+// verification) if pane capture fails.
+func (t *Tmux) sendEnterVerified(target, text string) error {
 	const (
 		maxRetries     = 3
 		initialBackoff = 500 * time.Millisecond
@@ -1502,9 +1556,36 @@ func (t *Tmux) sendEnterVerified(target string) error {
 			return nil
 		}
 
-		// Content unchanged — Enter may not have been processed. Retry.
-		if _, err := t.run("send-keys", "-t", target, "Enter"); err != nil {
-			return fmt.Errorf("send Enter (retry %d): %w", retry+1, err)
+		// A survey dialog may have stolen focus. Dismiss it (never type into
+		// it) before attempting recovery, then re-check whether that alone
+		// resolved things.
+		if t.isInSurveyDialog(target) {
+			t.dismissSurveyDialog(target)
+			postSnapshot, err = t.CapturePane(target, verifyLines)
+			if err == nil && postSnapshot != preSnapshot {
+				return nil
+			}
+		}
+
+		// Content still unchanged — Enter alone isn't registering. First
+		// retry: plain Enter (cheap, handles simple races). Later retries:
+		// reset the composer with C-u and retype before Enter, which is the
+		// sequence that actually clears a stuck composer.
+		if retry == 0 {
+			if _, err := t.run("send-keys", "-t", target, "Enter"); err != nil {
+				return fmt.Errorf("send Enter (retry %d): %w", retry+1, err)
+			}
+		} else {
+			if _, err := t.run("send-keys", "-t", target, "C-u"); err != nil {
+				return fmt.Errorf("clear composer (retry %d): %w", retry+1, err)
+			}
+			if err := t.sendMessageToTarget(target, text); err != nil {
+				return fmt.Errorf("retype composer (retry %d): %w", retry+1, err)
+			}
+			time.Sleep(adaptiveTextDelay(len(text)))
+			if _, err := t.run("send-keys", "-t", target, "Enter"); err != nil {
+				return fmt.Errorf("send Enter after retype (retry %d): %w", retry+1, err)
+			}
 		}
 
 		// Exponential backoff: 500ms → 1000ms → 2000ms
@@ -1712,6 +1793,14 @@ func (t *Tmux) NudgeSessionWithOpts(session, message string, opts NudgeOpts) err
 		t.dismissRewindMode(target)
 	}
 
+	// 0.5. Pre-delivery: dismiss the feedback survey dialog if it's open.
+	// Like Rewind, it captures all input — a nudge arriving while it's open
+	// is lost as a survey response instead of delivered. Never type the
+	// nudge text into it. (hq-1acje)
+	if t.isInSurveyDialog(target) {
+		t.dismissSurveyDialog(target)
+	}
+
 	// 1. Exit copy/scroll mode if active — copy mode intercepts input,
 	//    preventing delivery to the underlying process.
 	if inMode, _ := t.run("display-message", "-p", "-t", target, "#{pane_in_mode}"); strings.TrimSpace(inMode) == "1" {
@@ -1769,7 +1858,7 @@ func (t *Tmux) NudgeSessionWithOpts(session, message string, opts NudgeOpts) err
 
 	// 7. Send Enter with verification — polls pane content to confirm Enter
 	// was processed, retrying with exponential backoff under load. (GH#gt-0b5)
-	if err := t.sendEnterVerified(target); err != nil {
+	if err := t.sendEnterVerified(target, sanitized); err != nil {
 		return fmt.Errorf("nudge to session %q: %w", session, err)
 	}
 
@@ -1793,6 +1882,12 @@ func (t *Tmux) NudgePane(pane, message string) error {
 	// 0. Pre-delivery: dismiss Rewind menu if active. (GH#gt-8el)
 	if t.isInRewindMode(pane) {
 		t.dismissRewindMode(pane)
+	}
+
+	// 0.5. Pre-delivery: dismiss the feedback survey dialog if open. Never
+	// type the nudge text into it. (hq-1acje)
+	if t.isInSurveyDialog(pane) {
+		t.dismissSurveyDialog(pane)
 	}
 
 	// 1. Exit copy/scroll mode if active — copy mode intercepts input,
@@ -1830,7 +1925,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 
 	// 7. Send Enter with verification — polls pane content to confirm Enter
 	// was processed, retrying with exponential backoff under load. (GH#gt-0b5)
-	if err := t.sendEnterVerified(pane); err != nil {
+	if err := t.sendEnterVerified(pane, sanitized); err != nil {
 		return fmt.Errorf("nudge to pane %q: %w", pane, err)
 	}
 
